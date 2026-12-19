@@ -98,6 +98,10 @@ struct ContentView: View {
         }
     }
 
+    var baseURL: String {
+        server.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     func send() {
         let t = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty, !sending else { return }
@@ -106,7 +110,8 @@ struct ContentView: View {
         sending = true
         Task {
             do {
-                let reply = try await chatAPI(t)
+                let jobId = try await startChat(t)
+                let reply = try await waitReply(jobId)
                 await MainActor.run {
                     messages.append(ChatMessage(mine: false, text: reply.isEmpty ? "（这边没吐出字来）" : reply))
                     sending = false
@@ -120,27 +125,44 @@ struct ContentView: View {
         }
     }
 
-    func chatAPI(_ text: String) async throws -> String {
-        let base = server.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: base + "/api/chat") else { throw URLError(.badURL) }
+    struct StartResp: Decodable {
+        let ok: Bool
+        let id: String?
+        let error: String?
+    }
+
+    func startChat(_ text: String) async throws -> String {
+        guard let url = URL(string: baseURL + "/api/chat") else { throw URLError(.badURL) }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.timeoutInterval = 320
+        req.timeoutInterval = 30
         struct Body: Encodable { let text: String }
         req.httpBody = try JSONEncoder().encode(Body(text: text))
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
-            throw URLError(.badServerResponse)
+        let (data, _) = try await URLSession.shared.data(for: req)
+        let r = try JSONDecoder().decode(StartResp.self, from: data)
+        guard r.ok, let id = r.id else {
+            throw NSError(domain: "xi", code: 1, userInfo: [NSLocalizedDescriptionKey: r.error ?? "后端不肯接"])
         }
-        struct Resp: Decodable {
-            let ok: Bool
-            let text: String?
-            let error: String?
+        return id
+    }
+
+    struct ReplyResp: Decodable {
+        let status: String
+        let text: String?
+    }
+
+    func waitReply(_ id: String) async throws -> String {
+        guard let url = URL(string: baseURL + "/api/reply?id=" + id) else { throw URLError(.badURL) }
+        for _ in 0..<160 {
+            try await Task.sleep(nanoseconds: 1_500_000_000)
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 20
+            let (data, _) = try await URLSession.shared.data(for: req)
+            let r = try JSONDecoder().decode(ReplyResp.self, from: data)
+            if r.status == "done" { return r.text ?? "" }
         }
-        let r = try JSONDecoder().decode(Resp.self, from: data)
-        if !r.ok { throw NSError(domain: "xi", code: 1, userInfo: [NSLocalizedDescriptionKey: r.error ?? "backend refused"]) }
-        return r.text ?? ""
+        throw NSError(domain: "xi", code: 2, userInfo: [NSLocalizedDescriptionKey: "等太久了没等到回复"])
     }
 }
 
