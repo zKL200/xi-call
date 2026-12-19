@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 """XiCall 的本机后端：手机 App <-> DSH 会话。
 
-- GET  /api/ping            -> {"ok": true, "name": "汐"}
-- POST /api/chat {"text":..} -> 往 DSH 当前会话注入一句话，等回复，返回 {"ok":true,"text":"..."}
-                                可选 "wait": false -> 只注入，立刻返回
+- GET  /api/ping                 -> {"ok": true, "name": "汐"}
+- POST /api/chat {"text": ...}   -> 注入一句话，立刻返回 {"ok":true,"id":"..."}
+                                     （可选 "wait": true -> 老的同步模式）
+- GET  /api/reply?id=...        -> {"status":"pending"} 或 {"status":"done","text":"..."}
+- POST /api/chat + "wait":true   -> 同步等回复（curl 调试用）
 
 跑法：python xi_server.py [--port 8787]
 """
@@ -15,7 +17,9 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import zstandard as zstd
@@ -24,6 +28,8 @@ NODE = r"C:\Program Files\nodejs\node.exe"
 PING = r"D:\模型\ping_dsh.mjs"
 SESSION_ROOT = os.path.expanduser(r"~\.dsh\sessions")
 PORT = 8787
+
+JOBS: dict = {}
 
 
 # ---------------- DSH 会话 ----------------
@@ -98,7 +104,8 @@ def wait_reply(sid: str, t0: int, timeout: float = 300.0):
     return "\n\n".join(texts).strip()
 
 
-def chat(text: str, wait: bool = True):
+def inject(text: str):
+    """往 DSH 当前会话注入一条。返回 (sid, t0) 或 (None, error)。"""
     t0 = int(time.time() * 1000)
     try:
         p = subprocess.run(
@@ -108,26 +115,42 @@ def chat(text: str, wait: bool = True):
             creationflags=0x08000000,
         )
     except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "error": "inject failed: %s" % exc}
+        return None, "inject failed: %s" % exc
     out = (p.stdout or b"").decode("utf-8", "replace")
     err = (p.stderr or b"").decode("utf-8", "replace")
     print("  inject:", out.strip()[:200], err.strip()[:200], flush=True)
     m = re.search(r"→\s*(session-\S+)", out)
     if "注入成功" not in out or not m:
-        return {"ok": False, "error": (out.strip() or err.strip())[:200]}
-    sid = m.group(1).strip()
-    if not wait:
-        return {"ok": True, "session": sid, "waiting": False}
-    reply = wait_reply(sid, t0)
-    if reply is None:
-        return {"ok": True, "session": sid, "text": "", "note": "no reply yet"}
-    return {"ok": True, "session": sid, "text": reply}
+        return None, (out.strip() or err.strip())[:200]
+    return (m.group(1).strip(), t0), None
+
+
+def _job_worker(job_id: str, sid: str, t0: int):
+    try:
+        text = wait_reply(sid, t0)
+        JOBS[job_id].update({"done": True, "text": text or ""})
+    except Exception as exc:  # noqa: BLE001
+        JOBS[job_id].update({"done": True, "text": "", "error": str(exc)[:200]})
+
+
+def chat(text: str, wait: bool = True):
+    got, err = inject(text)
+    if got is None:
+        return {"ok": False, "error": err}
+    sid, t0 = got
+    if wait:
+        reply = wait_reply(sid, t0)
+        return {"ok": True, "session": sid, "text": reply or ""}
+    job = uuid.uuid4().hex
+    JOBS[job] = {"done": False, "text": ""}
+    threading.Thread(target=_job_worker, args=(job, sid, t0), daemon=True).start()
+    return {"ok": True, "id": job, "session": sid}
 
 
 # ---------------- HTTP ----------------
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "xi-server/0.2"
+    server_version = "xi-server/0.3"
 
     def _json(self, code: int, obj):
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -143,7 +166,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.startswith("/api/ping"):
-            return self._json(200, {"ok": True, "name": "汐", "version": "0.2"})
+            return self._json(200, {"ok": True, "name": "汐", "version": "0.3"})
+        if self.path.startswith("/api/reply"):
+            qid = self.path.split("id=", 1)[1].split("&")[0] if "id=" in self.path else ""
+            job = JOBS.get(qid)
+            if not job:
+                return self._json(200, {"status": "done", "text": "", "error": "unknown id"})
+            if not job.get("done"):
+                return self._json(200, {"status": "pending"})
+            return self._json(200, {"status": "done", "text": job.get("text", ""), "error": job.get("error")})
         return self._json(404, {"ok": False, "error": "not found"})
 
     def do_POST(self):
@@ -157,7 +188,7 @@ class Handler(BaseHTTPRequestHandler):
             if not text:
                 return self._json(400, {"ok": False, "error": "empty text"})
             print("chat:", text[:80], flush=True)
-            r = chat(text, wait=body.get("wait", True))
+            r = chat(text, wait=bool(body.get("wait", False)))
             return self._json(200, r)
         return self._json(404, {"ok": False, "error": "not found"})
 
