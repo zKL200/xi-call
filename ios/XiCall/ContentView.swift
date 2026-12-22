@@ -1,4 +1,6 @@
 import SwiftUI
+import UIKit
+import UserNotifications
 
 struct ChatMessage: Identifiable {
     let id = UUID()
@@ -12,6 +14,7 @@ struct ContentView: View {
     @State private var draft: String = ""
     @State private var sending = false
     @State private var showSettings = false
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         NavigationStack {
@@ -81,6 +84,14 @@ struct ContentView: View {
                     }
                 }
             }
+            .onAppear {
+                UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active {
+                    UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+                }
+            }
         }
     }
 
@@ -115,6 +126,9 @@ struct ContentView: View {
                 await MainActor.run {
                     messages.append(ChatMessage(mine: false, text: reply.isEmpty ? "（这边没吐出字来）" : reply))
                     sending = false
+                    if UIApplication.shared.applicationState != .active {
+                        notifyLocal(reply)
+                    }
                 }
             } catch {
                 await MainActor.run {
@@ -123,6 +137,16 @@ struct ContentView: View {
                 }
             }
         }
+    }
+
+    func notifyLocal(_ text: String) {
+        let content = UNMutableNotificationContent()
+        content.title = "汐"
+        content.body = text.isEmpty ? "（这边没吐出字来）" : String(text.prefix(200))
+        content.sound = .default
+        content.badge = 1
+        let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req)
     }
 
     struct StartResp: Decodable {
