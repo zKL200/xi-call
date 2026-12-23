@@ -26,6 +26,9 @@ struct ContentView: View {
     @State private var recorder: AVAudioRecorder? = nil
     @State private var recording = false
     @State private var recordURL: URL? = nil
+    // 壁纸
+    @State private var wallImage: UIImage? = nil
+    @State private var wallPicker: PhotosPickerItem? = nil
 
     var body: some View {
         NavigationStack {
@@ -82,6 +85,23 @@ struct ContentView: View {
                 }
                 .padding(10)
             }
+            .background {
+                GeometryReader { geo in
+                    ZStack {
+                        if let w = wallImage {
+                            Image(uiImage: w)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: geo.size.width, height: geo.size.height)
+                                .clipped()
+                            Color.black.opacity(0.35)
+                        } else {
+                            Color(.systemBackground)
+                        }
+                    }
+                }
+                .ignoresSafeArea()
+            }
             .navigationTitle("汐")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -97,6 +117,18 @@ struct ContentView: View {
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                                 .keyboardType(.URL)
+                        }
+                        Section("壁纸") {
+                            PhotosPicker(selection: $wallPicker, matching: .images) {
+                                Text("选一张照片当壁纸")
+                            }
+                            .onChange(of: wallPicker) { _, item in
+                                Task { await pickWall(item) }
+                            }
+                            if wallImage != nil {
+                                Button("清除壁纸") { clearWall() }
+                                    .foregroundStyle(.red)
+                            }
                         }
                         Section {
                             Text("同一个 Wi-Fi 下，填电脑的局域网地址。")
@@ -114,6 +146,7 @@ struct ContentView: View {
             }
             .onAppear {
                 loadHistory()
+                loadWall()
                 UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
                 AVAudioSession.sharedInstance().requestRecordPermission { _ in }
             }
@@ -155,8 +188,9 @@ struct ContentView: View {
                     Text(m.text)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
-                        .background(m.mine ? Color.accentColor.opacity(0.25) : Color(.secondarySystemBackground))
-                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                        .background(m.mine ? Color(red: 0.10, green: 0.62, blue: 0.98) : Color(.secondarySystemBackground))
+                        .foregroundStyle(m.mine ? Color.white : Color.primary)
+                        .clipShape(RoundedRectangle(cornerRadius: 16))
                         .textSelection(.enabled)
                 }
             }
@@ -186,6 +220,39 @@ struct ContentView: View {
            let arr = try? JSONDecoder().decode([ChatMessage].self, from: d) {
             messages = arr
         }
+    }
+
+    // MARK: - 壁纸
+
+    var wallURL: URL {
+        let d = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        return d.appendingPathComponent("wallpaper.jpg")
+    }
+
+    func loadWall() {
+        if let ui = UIImage(contentsOfFile: wallURL.path) { wallImage = ui }
+    }
+
+    func saveWall(_ ui: UIImage) {
+        let small = ui.xiResized(maxSide: 1800)
+        if let d = small.jpegData(compressionQuality: 0.85) {
+            try? d.write(to: wallURL)
+            wallImage = small
+        }
+    }
+
+    func clearWall() {
+        try? FileManager.default.removeItem(at: wallURL)
+        wallImage = nil
+    }
+
+    @MainActor
+    func pickWall(_ item: PhotosPickerItem?) async {
+        guard let item else { return }
+        defer { wallPicker = nil }
+        guard let data = try? await item.loadTransferable(type: Data.self) else { return }
+        guard let ui = UIImage(data: data) else { return }
+        saveWall(ui)
     }
 
     // MARK: - 文字 / 图片 / 语音 发送
