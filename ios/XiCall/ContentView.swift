@@ -10,6 +10,7 @@ struct ChatMessage: Identifiable, Codable {
     var text: String
     var imageData: Data? = nil
     var audioSec: Double? = nil
+    var ts: Date? = nil
 }
 
 struct ContentView: View {
@@ -36,12 +37,15 @@ struct ContentView: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 8) {
-                            ForEach(messages) { m in
+                            ForEach(Array(messages.enumerated()), id: \.element.id) { idx, m in
+                                if idx == 0 || needsTime(idx) {
+                                    timeLabel(m.ts)
+                                }
                                 bubble(m).id(m.id)
                             }
                             if sending {
                                 HStack {
-                                    Text("汐在打字…")
+                                    Text("汐 正在输入…")
                                         .font(.footnote)
                                         .foregroundStyle(.secondary)
                                     Spacer()
@@ -88,7 +92,7 @@ struct ContentView: View {
             .background {
                 GeometryReader { geo in
                     ZStack {
-                        if let w = wallImage {
+                        if let w = wallImage ?? UIImage(named: "XiSelf") {
                             Image(uiImage: w)
                                 .resizable()
                                 .scaledToFill()
@@ -160,8 +164,14 @@ struct ContentView: View {
 
     @ViewBuilder
     func bubble(_ m: ChatMessage) -> some View {
-        HStack {
+        HStack(alignment: .bottom, spacing: 6) {
             if m.mine { Spacer(minLength: 40) }
+            if !m.mine {
+                Image("XiSelf")
+                    .resizable()
+                    .frame(width: 30, height: 30)
+                    .clipShape(Circle())
+            }
             VStack(alignment: m.mine ? .trailing : .leading, spacing: 4) {
                 if let d = m.imageData, let ui = UIImage(data: d) {
                     Image(uiImage: ui)
@@ -181,20 +191,55 @@ struct ContentView: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
-                    .background(m.mine ? Color.accentColor.opacity(0.25) : Color(.secondarySystemBackground))
-                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                    .background(m.mine ? Color(red: 0.95, green: 0.80, blue: 0.52) : Color(.secondarySystemBackground))
+                    .foregroundStyle(m.mine ? Color(red: 0.18, green: 0.14, blue: 0.10) : Color.primary)
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
                 }
                 if !m.text.isEmpty {
                     Text(m.text)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
-                        .background(m.mine ? Color(red: 0.10, green: 0.62, blue: 0.98) : Color(.secondarySystemBackground))
-                        .foregroundStyle(m.mine ? Color.white : Color.primary)
+                        .background(m.mine ? Color(red: 0.95, green: 0.80, blue: 0.52) : Color(.secondarySystemBackground))
+                        .foregroundStyle(m.mine ? Color(red: 0.18, green: 0.14, blue: 0.10) : Color.primary)
                         .clipShape(RoundedRectangle(cornerRadius: 16))
                         .textSelection(.enabled)
                 }
             }
             if !m.mine { Spacer(minLength: 40) }
+        }
+    }
+
+    func needsTime(_ idx: Int) -> Bool {
+        if idx == 0 { return false }
+        guard let cur = messages[idx].ts, let prev = messages[idx - 1].ts else { return false }
+        return cur.timeIntervalSince(prev) > 300
+    }
+
+    func timeText(_ d: Date?) -> String {
+        guard let d else { return "" }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        let cal = Calendar.current
+        if cal.isDateInToday(d) {
+            f.dateFormat = "HH:mm"
+        } else if cal.isDateInYesterday(d) {
+            f.dateFormat = "昨天 HH:mm"
+        } else if cal.component(.year, from: d) == cal.component(.year, from: Date()) {
+            f.dateFormat = "M月d日 HH:mm"
+        } else {
+            f.dateFormat = "yyyy年M月d日 HH:mm"
+        }
+        return f.string(from: d)
+    }
+
+    @ViewBuilder
+    func timeLabel(_ d: Date?) -> some View {
+        HStack {
+            Spacer()
+            Text(timeText(d))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Spacer()
         }
     }
 
@@ -267,11 +312,11 @@ struct ContentView: View {
     func sendNow(text: String, image: Data?, audio: Data?, audioSec: Double = 0) {
         guard !sending else { return }
         if let image {
-            messages.append(ChatMessage(mine: true, text: text, imageData: image))
+            messages.append(ChatMessage(mine: true, text: text, imageData: image, ts: Date()))
         } else if audio != nil {
-            messages.append(ChatMessage(mine: true, text: "", audioSec: audioSec > 0 ? audioSec : nil))
+            messages.append(ChatMessage(mine: true, text: "", audioSec: audioSec > 0 ? audioSec : nil, ts: Date()))
         } else {
-            messages.append(ChatMessage(mine: true, text: text))
+            messages.append(ChatMessage(mine: true, text: text, ts: Date()))
         }
         saveHistory()
         sending = true
@@ -280,7 +325,7 @@ struct ContentView: View {
                 let jobId = try await startChat(text, image: image, audio: audio)
                 let reply = try await waitReply(jobId)
                 await MainActor.run {
-                    messages.append(ChatMessage(mine: false, text: reply.isEmpty ? "（这边没吐出字来）" : reply))
+                    messages.append(ChatMessage(mine: false, text: reply.isEmpty ? "（这边没吐出字来）" : reply, ts: Date()))
                     sending = false
                     saveHistory()
                     if UIApplication.shared.applicationState != .active {
@@ -289,7 +334,7 @@ struct ContentView: View {
                 }
             } catch {
                 await MainActor.run {
-                    messages.append(ChatMessage(mine: false, text: "（没连上：\(error.localizedDescription)）"))
+                    messages.append(ChatMessage(mine: false, text: "（没连上：\(error.localizedDescription)）", ts: Date()))
                     sending = false
                     saveHistory()
                 }
