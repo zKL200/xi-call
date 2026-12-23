@@ -6,6 +6,7 @@ import Foundation
 /// polling while it is in the background, and can pop a local notification
 /// the moment a reply arrives.
 final class BackgroundKeeper: ObservableObject {
+    static let shared = BackgroundKeeper()
     private var player: AVAudioPlayer?
     private var started = false
 
@@ -29,5 +30,13 @@ final class BackgroundKeeper: ObservableObject {
         } catch {
             print("BackgroundKeeper start failed: \(error)")
         }
+    }
+
+    /// 录完音之后音频会话被切到 playAndRecord，这里把它切回来并重新起静音循环。
+    func reactivate() {
+        player?.stop()
+        player = nil
+        started = false
+        start()
     }
 }

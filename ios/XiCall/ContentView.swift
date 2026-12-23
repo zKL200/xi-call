@@ -1,11 +1,14 @@
 import SwiftUI
 import UIKit
 import UserNotifications
+import PhotosUI
+import AVFoundation
 
-struct ChatMessage: Identifiable {
-    let id = UUID()
-    let mine: Bool
-    let text: String
+struct ChatMessage: Identifiable, Codable {
+    var id = UUID()
+    var mine: Bool
+    var text: String
+    var imageData: Data? = nil
 }
 
 struct ContentView: View {
@@ -15,6 +18,13 @@ struct ContentView: View {
     @State private var sending = false
     @State private var showSettings = false
     @Environment(\.scenePhase) private var scenePhase
+
+    // 图片
+    @State private var pickerItem: PhotosPickerItem? = nil
+    // 语音
+    @State private var recorder: AVAudioRecorder? = nil
+    @State private var recording = false
+    @State private var recordURL: URL? = nil
 
     var body: some View {
         NavigationStack {
@@ -45,6 +55,23 @@ struct ContentView: View {
                 }
 
                 HStack(alignment: .bottom, spacing: 8) {
+                    PhotosPicker(selection: $pickerItem, matching: .images) {
+                        Image(systemName: "photo")
+                            .font(.title3)
+                    }
+                    .onChange(of: pickerItem) { _, item in
+                        Task { await pickPhoto(item) }
+                    }
+
+                    Button {
+                        toggleRecord()
+                    } label: {
+                        Image(systemName: recording ? "stop.circle.fill" : "mic")
+                            .font(.title3)
+                            .foregroundStyle(recording ? .red : .primary)
+                    }
+                    .disabled(sending)
+
                     TextField("跟汐说点什么…", text: $draft, axis: .vertical)
                         .lineLimit(1...4)
                         .textFieldStyle(.roundedBorder)
@@ -85,7 +112,9 @@ struct ContentView: View {
                 }
             }
             .onAppear {
+                loadHistory()
                 UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+                AVAudioSession.sharedInstance().requestRecordPermission { _ in }
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {
@@ -99,12 +128,23 @@ struct ContentView: View {
     func bubble(_ m: ChatMessage) -> some View {
         HStack {
             if m.mine { Spacer(minLength: 40) }
-            Text(m.text)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(m.mine ? Color.accentColor.opacity(0.25) : Color(.secondarySystemBackground))
-                .clipShape(RoundedRectangle(cornerRadius: 14))
-                .textSelection(.enabled)
+            VStack(alignment: m.mine ? .trailing : .leading, spacing: 4) {
+                if let d = m.imageData, let ui = UIImage(data: d) {
+                    Image(uiImage: ui)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: 180, maxHeight: 240)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                }
+                if !m.text.isEmpty {
+                    Text(m.text)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(m.mine ? Color.accentColor.opacity(0.25) : Color(.secondarySystemBackground))
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                        .textSelection(.enabled)
+                }
+            }
             if !m.mine { Spacer(minLength: 40) }
         }
     }
@@ -113,19 +153,54 @@ struct ContentView: View {
         server.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    // MARK: - 聊天记录
+
+    func saveHistory() {
+        let copies = messages.map { m -> ChatMessage in
+            var c = m
+            c.imageData = nil
+            return c
+        }
+        if let d = try? JSONEncoder().encode(copies) {
+            UserDefaults.standard.set(d, forKey: "history")
+        }
+    }
+
+    func loadHistory() {
+        if let d = UserDefaults.standard.data(forKey: "history"),
+           let arr = try? JSONDecoder().decode([ChatMessage].self, from: d) {
+            messages = arr
+        }
+    }
+
+    // MARK: - 文字 / 图片 / 语音 发送
+
     func send() {
         let t = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty, !sending else { return }
-        messages.append(ChatMessage(mine: true, text: t))
         draft = ""
+        sendNow(text: t, image: nil, audio: nil)
+    }
+
+    func sendNow(text: String, image: Data?, audio: Data?) {
+        guard !sending else { return }
+        if let image {
+            messages.append(ChatMessage(mine: true, text: text, imageData: image))
+        } else if audio != nil {
+            messages.append(ChatMessage(mine: true, text: "🎤 语音"))
+        } else {
+            messages.append(ChatMessage(mine: true, text: text))
+        }
+        saveHistory()
         sending = true
         Task {
             do {
-                let jobId = try await startChat(t)
+                let jobId = try await startChat(text, image: image, audio: audio)
                 let reply = try await waitReply(jobId)
                 await MainActor.run {
                     messages.append(ChatMessage(mine: false, text: reply.isEmpty ? "（这边没吐出字来）" : reply))
                     sending = false
+                    saveHistory()
                     if UIApplication.shared.applicationState != .active {
                         notifyLocal(reply)
                     }
@@ -134,10 +209,74 @@ struct ContentView: View {
                 await MainActor.run {
                     messages.append(ChatMessage(mine: false, text: "（没连上：\(error.localizedDescription)）"))
                     sending = false
+                    saveHistory()
                 }
             }
         }
     }
+
+    // MARK: - 图片
+
+    @MainActor
+    func pickPhoto(_ item: PhotosPickerItem?) async {
+        guard let item else { return }
+        defer { pickerItem = nil }
+        guard let data = try? await item.loadTransferable(type: Data.self) else { return }
+        guard let ui = UIImage(data: data) else { return }
+        let small = ui.xiResized(maxSide: 1280)
+        guard let jpg = small.jpegData(compressionQuality: 0.7) else { return }
+        let caption = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !caption.isEmpty { draft = "" }
+        sendNow(text: caption, image: jpg, audio: nil)
+    }
+
+    // MARK: - 语音
+
+    func toggleRecord() {
+        if recording { stopRecord() } else { startRecord() }
+    }
+
+    func startRecord() {
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth])
+            try session.setActive(true)
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("xi_voice_\(UUID().uuidString).m4a")
+            let settings: [String: Any] = [
+                AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
+                AVSampleRateKey: 16000,
+                AVNumberOfChannelsKey: 1,
+                AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue
+            ]
+            let r = try AVAudioRecorder(url: url, settings: settings)
+            r.prepareToRecord()
+            r.record()
+            recorder = r
+            recordURL = url
+            recording = true
+        } catch {
+            recording = false
+        }
+    }
+
+    func stopRecord() {
+        recorder?.stop()
+        recorder = nil
+        recording = false
+        guard let url = recordURL else { return }
+        recordURL = nil
+        let data = (try? Data(contentsOf: url)) ?? Data()
+        try? FileManager.default.removeItem(at: url)
+        // 回到播放会话，把后台静音循环接上
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        try? AVAudioSession.sharedInstance().setActive(true)
+        BackgroundKeeper.shared.reactivate()
+        if data.count > 2000 {
+            sendNow(text: "", image: nil, audio: data)
+        }
+    }
+
+    // MARK: - 通知
 
     func notifyLocal(_ text: String) {
         let content = UNMutableNotificationContent()
@@ -155,14 +294,21 @@ struct ContentView: View {
         let error: String?
     }
 
-    func startChat(_ text: String) async throws -> String {
+    func startChat(_ text: String, image: Data?, audio: Data?) async throws -> String {
         guard let url = URL(string: baseURL + "/api/chat") else { throw URLError(.badURL) }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.timeoutInterval = 30
-        struct Body: Encodable { let text: String }
-        req.httpBody = try JSONEncoder().encode(Body(text: text))
+        req.timeoutInterval = 60
+        struct Body: Encodable {
+            let text: String
+            let image: String?
+            let audio: String?
+        }
+        let body = Body(text: text,
+                        image: image?.base64EncodedString(),
+                        audio: audio?.base64EncodedString())
+        req.httpBody = try JSONEncoder().encode(body)
         let (data, _) = try await URLSession.shared.data(for: req)
         let r = try JSONDecoder().decode(StartResp.self, from: data)
         guard r.ok, let id = r.id else {
@@ -187,6 +333,18 @@ struct ContentView: View {
             if r.status == "done" { return r.text ?? "" }
         }
         throw NSError(domain: "xi", code: 2, userInfo: [NSLocalizedDescriptionKey: "等太久了没等到回复"])
+    }
+}
+
+extension UIImage {
+    func xiResized(maxSide: CGFloat) -> UIImage {
+        let w = size.width, h = size.height
+        let m = max(w, h)
+        if m <= maxSide { return self }
+        let s = maxSide / m
+        let nw = w * s, nh = h * s
+        let r = UIGraphicsImageRenderer(size: CGSize(width: nw, height: nh))
+        return r.image { _ in self.draw(in: CGRect(x: 0, y: 0, width: nw, height: nh)) }
     }
 }
 
