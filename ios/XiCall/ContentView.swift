@@ -9,6 +9,7 @@ struct ChatMessage: Identifiable, Codable {
     var mine: Bool
     var text: String
     var imageData: Data? = nil
+    var audioSec: Double? = nil
 }
 
 struct ContentView: View {
@@ -136,6 +137,20 @@ struct ContentView: View {
                         .frame(maxWidth: 180, maxHeight: 240)
                         .clipShape(RoundedRectangle(cornerRadius: 12))
                 }
+                if let sec = m.audioSec {
+                    HStack(spacing: 8) {
+                        Image(systemName: "play.fill")
+                            .font(.caption)
+                        Image(systemName: "waveform")
+                            .font(.title3)
+                        Text("\(Int(round(sec)))″")
+                            .font(.footnote)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(m.mine ? Color.accentColor.opacity(0.25) : Color(.secondarySystemBackground))
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                }
                 if !m.text.isEmpty {
                     Text(m.text)
                         .padding(.horizontal, 12)
@@ -182,12 +197,12 @@ struct ContentView: View {
         sendNow(text: t, image: nil, audio: nil)
     }
 
-    func sendNow(text: String, image: Data?, audio: Data?) {
+    func sendNow(text: String, image: Data?, audio: Data?, audioSec: Double = 0) {
         guard !sending else { return }
         if let image {
             messages.append(ChatMessage(mine: true, text: text, imageData: image))
         } else if audio != nil {
-            messages.append(ChatMessage(mine: true, text: "🎤 语音"))
+            messages.append(ChatMessage(mine: true, text: "", audioSec: audioSec > 0 ? audioSec : nil))
         } else {
             messages.append(ChatMessage(mine: true, text: text))
         }
@@ -260,6 +275,7 @@ struct ContentView: View {
     }
 
     func stopRecord() {
+        let dur = recorder?.currentTime ?? 0
         recorder?.stop()
         recorder = nil
         recording = false
@@ -272,7 +288,7 @@ struct ContentView: View {
         try? AVAudioSession.sharedInstance().setActive(true)
         BackgroundKeeper.shared.reactivate()
         if data.count > 2000 {
-            sendNow(text: "", image: nil, audio: data)
+            sendNow(text: "", image: nil, audio: data, audioSec: dur)
         }
     }
 
