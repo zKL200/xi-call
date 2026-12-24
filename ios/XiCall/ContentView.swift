@@ -30,6 +30,8 @@ struct ContentView: View {
     // 壁纸
     @State private var wallImage: UIImage? = nil
     @State private var wallPicker: PhotosPickerItem? = nil
+    // 回复语音
+    @State private var replyPlayer: AVAudioPlayer? = nil
 
     var body: some View {
         NavigationStack {
@@ -323,7 +325,8 @@ struct ContentView: View {
         Task {
             do {
                 let jobId = try await startChat(text, image: image, audio: audio)
-                let reply = try await waitReply(jobId)
+                let res = try await waitReply(jobId)
+                let reply = res.text
                 await MainActor.run {
                     messages.append(ChatMessage(mine: false, text: reply.isEmpty ? "（这边没吐出字来）" : reply, ts: Date()))
                     sending = false
@@ -331,6 +334,9 @@ struct ContentView: View {
                     if UIApplication.shared.applicationState != .active {
                         notifyLocal(reply)
                     }
+                }
+                if res.hasAudio {
+                    playReplyAudio(jobId)
                 }
             } catch {
                 await MainActor.run {
@@ -448,9 +454,15 @@ struct ContentView: View {
     struct ReplyResp: Decodable {
         let status: String
         let text: String?
+        let audio: Bool?
     }
 
-    func waitReply(_ id: String) async throws -> String {
+    struct ReplyResult {
+        let text: String
+        let hasAudio: Bool
+    }
+
+    func waitReply(_ id: String) async throws -> ReplyResult {
         guard let url = URL(string: baseURL + "/api/reply?id=" + id) else { throw URLError(.badURL) }
         for _ in 0..<160 {
             try await Task.sleep(nanoseconds: 1_500_000_000)
@@ -458,9 +470,25 @@ struct ContentView: View {
             req.timeoutInterval = 20
             let (data, _) = try await URLSession.shared.data(for: req)
             let r = try JSONDecoder().decode(ReplyResp.self, from: data)
-            if r.status == "done" { return r.text ?? "" }
+            if r.status == "done" { return ReplyResult(text: r.text ?? "", hasAudio: r.audio ?? false) }
         }
         throw NSError(domain: "xi", code: 2, userInfo: [NSLocalizedDescriptionKey: "等太久了没等到回复"])
+    }
+
+    func playReplyAudio(_ id: String) {
+        guard let url = URL(string: baseURL + "/api/audio?id=" + id) else { return }
+        URLSession.shared.dataTask(with: url) { data, _, _ in
+            guard let data, !data.isEmpty else { return }
+            DispatchQueue.main.async {
+                try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                try? AVAudioSession.sharedInstance().setActive(true)
+                if let p = try? AVAudioPlayer(data: data) {
+                    p.prepareToPlay()
+                    p.play()
+                    replyPlayer = p
+                }
+            }
+        }.resume()
     }
 }
 
