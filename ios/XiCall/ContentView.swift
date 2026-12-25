@@ -373,7 +373,7 @@ struct ContentView: View {
                 var vsec: Double? = nil
                 if res.hasAudio {
                     if let d = await fetchAudio(jobId) {
-                        vsec = AVAudioPlayer(data: d)?.duration
+                        vsec = (try? AVAudioPlayer(data: d))?.duration
                     }
                 }
                 await MainActor.run {
