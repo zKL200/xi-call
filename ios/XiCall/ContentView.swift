@@ -11,6 +11,9 @@ struct ChatMessage: Identifiable, Codable {
     var imageData: Data? = nil
     var audioSec: Double? = nil
     var ts: Date? = nil
+    var voice: Bool? = nil
+    var voiceSec: Double? = nil
+    var jobId: String? = nil
 }
 
 struct ContentView: View {
@@ -32,6 +35,7 @@ struct ContentView: View {
     @State private var wallPicker: PhotosPickerItem? = nil
     // 回复语音
     @State private var replyPlayer: AVAudioPlayer? = nil
+    @State private var transcriptShown: Set<UUID> = []
 
     var body: some View {
         NavigationStack {
@@ -188,7 +192,7 @@ struct ContentView: View {
                             .font(.caption)
                         Image(systemName: "waveform")
                             .font(.title3)
-                        Text("\(Int(round(sec)))″")
+                        Text("\(max(1, Int(round(sec))))″")
                             .font(.footnote)
                     }
                     .padding(.horizontal, 14)
@@ -197,12 +201,51 @@ struct ContentView: View {
                     .foregroundStyle(m.mine ? Color(red: 0.18, green: 0.14, blue: 0.10) : Color.primary)
                     .clipShape(RoundedRectangle(cornerRadius: 16))
                 }
-                if !m.text.isEmpty {
+                if m.voice == true {
+                    Button {
+                        playVoice(m)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "play.fill")
+                                .font(.caption)
+                            Image(systemName: "waveform")
+                                .font(.title3)
+                            Text("\(max(1, Int(round(m.voiceSec ?? 0))))″")
+                                .font(.footnote)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(Color(.secondarySystemBackground))
+                        .foregroundStyle(Color.primary)
+                        .clipShape(RoundedRectangle(cornerRadius: 16))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button(transcriptShown.contains(m.id) ? "收起文字" : "转文字") {
+                        if transcriptShown.contains(m.id) {
+                            transcriptShown.remove(m.id)
+                        } else {
+                            transcriptShown.insert(m.id)
+                        }
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                }
+                if m.voice != true && !m.text.isEmpty {
                     Text(m.text)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
                         .background(m.mine ? Color(red: 0.95, green: 0.80, blue: 0.52) : Color(.secondarySystemBackground))
                         .foregroundStyle(m.mine ? Color(red: 0.18, green: 0.14, blue: 0.10) : Color.primary)
+                        .clipShape(RoundedRectangle(cornerRadius: 16))
+                        .textSelection(.enabled)
+                }
+                if m.voice == true && transcriptShown.contains(m.id) && !m.text.isEmpty {
+                    Text(m.text)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Color(.secondarySystemBackground))
+                        .foregroundStyle(Color.primary)
                         .clipShape(RoundedRectangle(cornerRadius: 16))
                         .textSelection(.enabled)
                 }
@@ -327,16 +370,24 @@ struct ContentView: View {
                 let jobId = try await startChat(text, image: image, audio: audio)
                 let res = try await waitReply(jobId)
                 let reply = res.text
+                var vsec: Double? = nil
+                if res.hasAudio {
+                    if let d = await fetchAudio(jobId) {
+                        vsec = AVAudioPlayer(data: d)?.duration
+                    }
+                }
                 await MainActor.run {
-                    messages.append(ChatMessage(mine: false, text: reply.isEmpty ? "（这边没吐出字来）" : reply, ts: Date()))
+                    messages.append(ChatMessage(mine: false,
+                                                 text: reply.isEmpty ? "（这边没吐出字来）" : reply,
+                                                 ts: Date(),
+                                                 voice: res.hasAudio,
+                                                 voiceSec: vsec,
+                                                 jobId: res.hasAudio ? jobId : nil))
                     sending = false
                     saveHistory()
                     if UIApplication.shared.applicationState != .active {
                         notifyLocal(reply)
                     }
-                }
-                if res.hasAudio {
-                    playReplyAudio(jobId)
                 }
             } catch {
                 await MainActor.run {
@@ -475,8 +526,16 @@ struct ContentView: View {
         throw NSError(domain: "xi", code: 2, userInfo: [NSLocalizedDescriptionKey: "等太久了没等到回复"])
     }
 
-    func playReplyAudio(_ id: String) {
-        guard let url = URL(string: baseURL + "/api/audio?id=" + id) else { return }
+    func fetchAudio(_ id: String) async -> Data? {
+        guard let url = URL(string: baseURL + "/api/audio?id=" + id) else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 60
+        return try? await URLSession.shared.data(for: req).0
+    }
+
+    func playVoice(_ m: ChatMessage) {
+        guard let jid = m.jobId else { return }
+        guard let url = URL(string: baseURL + "/api/audio?id=" + jid) else { return }
         URLSession.shared.dataTask(with: url) { data, _, _ in
             guard let data, !data.isEmpty else { return }
             DispatchQueue.main.async {
